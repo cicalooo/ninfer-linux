@@ -1,0 +1,193 @@
+From c6e9bfe5df4be9d41b608c845e3bc87d64e5301a Mon Sep 17 00:00:00 2001
+From: cicalooo <cicalooo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:20:01 +1100
+Subject: [PATCH 3/3] feat: --video-fps sampling override for Qwen3.x and Qwen4
+ media (CLI and serve)
+
+---
+ apps/cli/main.cpp                        | 1 +
+ apps/cli/options.cpp                     | 7 +++++++
+ apps/cli/options.h                       | 1 +
+ include/ninfer/engine_options.h          | 3 +++
+ src/models/qwen3_5/frontend/frontend.cpp | 6 ++++++
+ src/models/qwen3_5/frontend/frontend.h   | 3 +++
+ src/runtime/engine/model_instance.cpp    | 1 +
+ src/runtime/engine/qwen4_exp_core.cpp    | 2 ++
+ src/serve/generation_service.cpp         | 1 +
+ src/serve/serve_options.cpp              | 9 +++++++++
+ src/serve/serve_options.h                | 1 +
+ 11 files changed, 35 insertions(+)
+
+diff --git a/apps/cli/main.cpp b/apps/cli/main.cpp
+index ff6688f4..78902578 100644
+--- a/apps/cli/main.cpp
++++ b/apps/cli/main.cpp
+@@ -434,6 +434,7 @@ int main(int argc, char** argv) {
+         engine_options.enable_vision            = cli.enable_vision;
+         engine_options.vision_residency         = cli.vision_residency;
+         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
++        engine_options.video_fps                = cli.video_fps;
+         engine_options.cuda_graph_mode          = cli.cuda_graph_mode;
+         engine_options.gpu_clock_floor_mhz      = cli.gpu_clock_floor_mhz;
+         engine_options.lm_head_q4               = cli.lm_head_q4;
+diff --git a/apps/cli/options.cpp b/apps/cli/options.cpp
+index d77b5ea2..3e509850 100644
+--- a/apps/cli/options.cpp
++++ b/apps/cli/options.cpp
+@@ -426,6 +426,8 @@ std::string usage_text(const char* argv0) {
+            "  --vision-cpu                  --vision with --vision-residency cpu\n"
+            "  --vision-max-merged N         merged tokens of one media item (default 16384);\n"
+            "                                larger media is downscaled\n"
++           "  --video-fps F                 video sampling rate (0 < F <= 8; default: the\n"
++           "                                artifact's 2 fps)\n"
+            "\n"
+            "LOGGING\n"
+            "  --log-level L                 trace, debug, info (default), warning, error,\n"
+@@ -709,6 +711,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
+             } else {
+                 throw std::invalid_argument("--vision-offload must be on or off");
+             }
++        } else if (arg == "--video-fps") {
++            options.video_fps = parse_float(value(arg), "video-fps", 0.0F, 8.0F);
++            if (!(options.video_fps > 0.0)) {
++                throw std::invalid_argument("--video-fps must be in (0, 8]");
++            }
+         } else if (arg == "--vision-max-merged") {
+             options.vision_max_merged_tokens = parse_u32(value(arg), "vision-max-merged");
+             vision_max_merged_explicit       = true;
+diff --git a/apps/cli/options.h b/apps/cli/options.h
+index 85dd7055..42c3e41c 100644
+--- a/apps/cli/options.h
++++ b/apps/cli/options.h
+@@ -63,6 +63,7 @@ struct Options {
+     bool enable_vision  = false;
+     VisionResidency vision_residency       = VisionResidency::Resident;
+     std::uint32_t vision_max_merged_tokens = 16384;
++    double video_fps                       = 0.0;
+     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
+     std::uint32_t gpu_clock_floor_mhz = 0;
+     bool lm_head_q4     = false;
+diff --git a/include/ninfer/engine_options.h b/include/ninfer/engine_options.h
+index 25d1d66e..c1e098ae 100644
+--- a/include/ninfer/engine_options.h
++++ b/include/ninfer/engine_options.h
+@@ -777,6 +777,9 @@ struct EngineOptions {
+     // Largest merged-token count one media item may occupy; larger media is downscaled at
+     // preprocessing. Also bounds the overlay window.
+     std::uint32_t vision_max_merged_tokens = 16384;
++    // Video sample rate (frames per second) for Qwen media, applied after the artifact's
++    // fps=2 check. 0 keeps the artifact's rate; otherwise (0, 8].
++    double video_fps                       = 0.0;
+     CudaGraphMode cuda_graph_mode          = CudaGraphMode::Auto;
+     // Explicit total CUDA Graph driver-state allowance in bytes; zero keeps the
+     // computed per-profile allowance.
+diff --git a/src/models/qwen3_5/frontend/frontend.cpp b/src/models/qwen3_5/frontend/frontend.cpp
+index 44a8c524..44327981 100644
+--- a/src/models/qwen3_5/frontend/frontend.cpp
++++ b/src/models/qwen3_5/frontend/frontend.cpp
+@@ -1086,6 +1086,12 @@ public:
+             g.video_tokens = std::min(g.video_tokens, g.max_tokens);
+         } else {
+             fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
++            if (options.video_fps != 0.0) {
++                if (!(options.video_fps > 0.0) || options.video_fps > 8.0) {
++                    throw std::invalid_argument("--video-fps must be in (0, 8]");
++                }
++                processor.video_fps = options.video_fps;
++            }
+         }
+         if (options.max_context == 0) {
+             throw std::invalid_argument("frontend max_context must be nonzero");
+diff --git a/src/models/qwen3_5/frontend/frontend.h b/src/models/qwen3_5/frontend/frontend.h
+index 8a7e8e82..4dbd0635 100644
+--- a/src/models/qwen3_5/frontend/frontend.h
++++ b/src/models/qwen3_5/frontend/frontend.h
+@@ -36,6 +36,9 @@ struct FrontendOptions {
+     // Largest merged-token count one media item may occupy; larger media is downscaled at
+     // preprocessing instead of being rejected. Zero leaves the artifact's pixel ceilings.
+     std::uint32_t vision_max_merged_tokens = 16384;
++    // Video sample rate (frames per second) for Qwen media, applied after the artifact's
++    // fps=2 check. 0 keeps the artifact's rate; otherwise (0, 8].
++    double video_fps = 0.0;
+     // End-of-thinking message injected when a request hits its thinking budget. Empty
+     // preserves the built-in canonical control suffix; a message lacking the canonical
+     // </think> close serialization gets it appended at startup.
+diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
+index 5097eb24..89bd9a19 100644
+--- a/src/runtime/engine/model_instance.cpp
++++ b/src/runtime/engine/model_instance.cpp
+@@ -607,6 +607,7 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
+            .media_live_bytes         = options.media_live_bytes,
+            .media_preprocess_threads = options.media_preprocess_threads,
+            .vision_max_merged_tokens = options.vision_max_merged_tokens,
++           .video_fps                = options.video_fps,
+            .thinking_budget_message  = options.thinking_budget_message,
+            .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
+            .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
+diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_exp_core.cpp
+index 5c987234..4d9805b5 100644
+--- a/src/runtime/engine/qwen4_exp_core.cpp
++++ b/src/runtime/engine/qwen4_exp_core.cpp
+@@ -407,6 +407,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
+                                  .max_context             = options.max_context,
+                                  .media_cache_bytes       = options.media_cache_bytes,
+                                  .media_live_bytes        = options.media_live_bytes,
++                                 .vision_max_merged_tokens = options.vision_max_merged_tokens,
++                                 .video_fps               = options.video_fps,
+                                  .thinking_budget_message = options.thinking_budget_message,
+                                  .loop_cd = text.loop && text.loop->looping() &&
+                                             text.loop->cd_omega != 0}),
+diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
+index 31b7a81e..29ffe624 100644
+--- a/src/serve/generation_service.cpp
++++ b/src/serve/generation_service.cpp
+@@ -319,6 +319,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
+     options.prompt_routes.apply(engine_options);
+     engine_options.vision_residency         = options.vision_residency;
+     engine_options.vision_max_merged_tokens = options.vision_max_merged_tokens;
++    engine_options.video_fps                = options.video_fps;
+     engine_options.cuda_graph_mode          = options.cuda_graph_mode;
+     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
+     engine_options.lm_head_q4               = options.lm_head_q4;
+diff --git a/src/serve/serve_options.cpp b/src/serve/serve_options.cpp
+index 78128638..893b13b3 100644
+--- a/src/serve/serve_options.cpp
++++ b/src/serve/serve_options.cpp
+@@ -616,6 +616,8 @@ std::string serve_usage_text(const char* argv0) {
+            "  --vision-cpu                  --vision with --vision-residency cpu\n"
+            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
+            "                                (default 16384); larger media is downscaled\n"
++           "  --video-fps F                 video sampling rate (0 < F <= 8; default: the\n"
++           "                                artifact's 2 fps)\n"
+            "  --media-cache-mib N           retained prepared media (default 1024; 0\n"
+            "                                disables)\n"
+            "  --media-urls SIZE             fetch the HTTP(S) image and video URLs of\n"
+@@ -1564,6 +1566,13 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+             }
+             continue;
+         }
++        if (arg == "--video-fps") {
++            options.video_fps = parse_float_in(require_value("--video-fps"), "video-fps", 0.0F, 8.0F);
++            if (!(options.video_fps > 0.0)) {
++                throw std::invalid_argument("--video-fps must be in (0, 8]");
++            }
++            continue;
++        }
+         if (arg == "--vision-max-merged") {
+             const std::uint64_t merged =
+                 parse_u64(require_value("--vision-max-merged"), "vision-max-merged");
+diff --git a/src/serve/serve_options.h b/src/serve/serve_options.h
+index 5199fba9..db4cfd71 100644
+--- a/src/serve/serve_options.h
++++ b/src/serve/serve_options.h
+@@ -127,6 +127,7 @@ struct ServeOptions {
+     bool enable_vision      = false;
+     VisionResidency vision_residency       = VisionResidency::Resident;
+     std::uint32_t vision_max_merged_tokens = 16384;
++    double video_fps                       = 0.0;
+     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
+     std::uint32_t gpu_clock_floor_mhz = 0;
+     bool lm_head_q4         = false;
+-- 
+2.56.1
+

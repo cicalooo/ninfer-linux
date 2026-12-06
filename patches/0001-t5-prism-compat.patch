@@ -1,7 +1,7 @@
-From 79d608ae3728097dd0e4f06aaba0cd7955dc144d Mon Sep 17 00:00:00 2001
+From 2b544e211538ae8ba6a5f154d739ea53b5b31ef1 Mon Sep 17 00:00:00 2001
 From: cicalooo <153059103+cicalooo@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 11:16:41 +1100
-Subject: [PATCH] feat: lossless load-time t5_g128_fp16 and prism_hadamard
+Subject: [PATCH 1/3] feat: lossless load-time t5_g128_fp16 and prism_hadamard
  compatibility
 
 ---
@@ -38,7 +38,7 @@ index 931853cf..58b1c80e 100644
      }
      if (demand.transcode && *demand.transcode != target) {
 diff --git a/src/artifact/formats.cpp b/src/artifact/formats.cpp
-index 2aecad5e..b9dfd6de 100644
+index 12da4d6e..e7207e34 100644
 --- a/src/artifact/formats.cpp
 +++ b/src/artifact/formats.cpp
 @@ -42,6 +42,7 @@ constexpr std::array kFormats = {
@@ -48,8 +48,8 @@ index 2aecad5e..b9dfd6de 100644
 +    std::pair{QType::T5_G128_FP16, std::string_view{"t5_g128_fp16"}},
      std::pair{QType::FP16, std::string_view{"fp16"}},
      std::pair{QType::UINT16, std::string_view{"uint16"}},
- };
-@@ -52,6 +53,7 @@ constexpr std::array kLayouts = {
+     std::pair{QType::MXFP8, std::string_view{"mxfp8"}},
+@@ -53,6 +54,7 @@ constexpr std::array kLayouts = {
      std::pair{QuantLayout::RowInterleaved, std::string_view{"row_interleaved_v1"}},
      std::pair{QuantLayout::BlockScaleK16M128x4, std::string_view{"block_scale_k16_m128x4_v1"}},
      std::pair{QuantLayout::GgufBlocks, std::string_view{"gguf_blocks_v1"}},
@@ -58,7 +58,7 @@ index 2aecad5e..b9dfd6de 100644
  
  // Layouts a device may hold but an artifact may never declare. They are produced by a load-time
 diff --git a/src/artifact/materializer.cpp b/src/artifact/materializer.cpp
-index 5953ad97..02bca496 100644
+index d3a2dd34..41c5da1f 100644
 --- a/src/artifact/materializer.cpp
 +++ b/src/artifact/materializer.cpp
 @@ -502,8 +502,10 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
@@ -252,17 +252,17 @@ index 9c26f665..16113b40 100644
 +
  } // namespace ninfer::artifact
 diff --git a/src/core/qtype.h b/src/core/qtype.h
-index bca8af60..60c73f76 100644
+index 4452e0af..7fef571d 100644
 --- a/src/core/qtype.h
 +++ b/src/core/qtype.h
-@@ -63,6 +63,10 @@ enum class QType : std::uint16_t {
-     // values 16 t + i, byte i >= 16 values 80 + 8 t + i - 16 (digit t = 0..4), qh byte h values
-     // 120 + 2 t + h (t = 0..3); digit t of byte q is ((q * 3^t) mod 256) * 3 >> 8, value digit - 1.
-     GGUF_PTQ1_0 = 34,
+@@ -66,6 +66,10 @@ enum class QType : std::uint16_t {
+     // OCP MXFP8 (RowSplit): E4M3FN codes (one byte per element) with one E8M0 exponent scale byte
+     // per 32 columns.
+     MXFP8 = 35,
 +    // Scaled base-3 ternary codes {-1, 0, +1} (stored as {0, 1, 2}) in 13-byte units of 64
 +    // columns, with one binary16 multiplier per 128 columns (TernaryRowK128 layout). Transcoded
 +    // losslessly to T2_G128_FP16 at load time.
-+    T5_G128_FP16 = 35,
++    T5_G128_FP16 = 36,
  };
  
  [[nodiscard]] constexpr bool is_gguf(QType format) {
@@ -280,10 +280,10 @@ index 2a5a2393..0ad7a3f9 100644
  
  // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the
 diff --git a/src/core/weight_view.cpp b/src/core/weight_view.cpp
-index 0669f53c..ccbc0eb9 100644
+index d2855cd8..34b00ffb 100644
 --- a/src/core/weight_view.cpp
 +++ b/src/core/weight_view.cpp
-@@ -182,6 +182,15 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
+@@ -187,6 +187,15 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
          out.scale_bytes_per_row = k / 16;
          out.code_bytes          = out.elements / 2;
          out.scale_offset        = aligned(out.code_bytes, 256);
@@ -300,7 +300,7 @@ index 0669f53c..ccbc0eb9 100644
          throw std::invalid_argument("unknown quantized weight layout");
      }
 diff --git a/src/models/qwen3_5/config.cpp b/src/models/qwen3_5/config.cpp
-index d657dd73..9899d07c 100644
+index 244206b4..ddb33b4d 100644
 --- a/src/models/qwen3_5/config.cpp
 +++ b/src/models/qwen3_5/config.cpp
 @@ -107,6 +107,54 @@ RopeConfig rope(const Json& value, std::uint32_t head_dim) {
@@ -379,7 +379,7 @@ index d657dd73..9899d07c 100644
  }
  
 diff --git a/src/models/qwen3_5/config.h b/src/models/qwen3_5/config.h
-index 52bb2bd2..477dc8ad 100644
+index 8ab92dae..4b32e0a9 100644
 --- a/src/models/qwen3_5/config.h
 +++ b/src/models/qwen3_5/config.h
 @@ -8,7 +8,10 @@
@@ -393,8 +393,8 @@ index 52bb2bd2..477dc8ad 100644
  #include <variant>
  #include <vector>
  
-@@ -72,6 +75,13 @@ struct MoeConfig {
-     std::uint32_t shared_expert_intermediate_size = 0;
+@@ -137,6 +140,13 @@ private:
+     }
  };
  
 +struct PrismHadamardConfig {
@@ -407,19 +407,19 @@ index 52bb2bd2..477dc8ad 100644
  struct TextConfig {
      Architecture architecture             = Architecture::Qwen3_5;
      std::uint32_t hidden_size             = 0;
-@@ -88,6 +98,7 @@ struct TextConfig {
-     std::optional<RopeConfig> rope_parameters;
-     std::optional<GdnConfig> gdn;
-     std::variant<DenseConfig, MoeConfig> ffn;
+@@ -163,6 +173,7 @@ struct TextConfig {
+     [[nodiscard]] MixerKind stored_layer_type(std::uint32_t layer) const {
+         return layer_types.at(loop ? loop->visit_of(layer) : layer);
+     }
 +    std::optional<PrismHadamardConfig> prism_hadamard;
  };
  
  struct VisionConfig {
 diff --git a/src/models/qwen3_5/load.cpp b/src/models/qwen3_5/load.cpp
-index f59965b1..dbc2cbc7 100644
+index f45593ab..7de29872 100644
 --- a/src/models/qwen3_5/load.cpp
 +++ b/src/models/qwen3_5/load.cpp
-@@ -139,6 +139,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
+@@ -167,6 +167,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
          if (out->weights.mtp) { out->weights.mtp->output_head = out->weights.proposal->head; }
          if (out->weights.draft) { out->weights.draft->output_head = out->weights.proposal->head; }
      }
@@ -428,10 +428,10 @@ index f59965b1..dbc2cbc7 100644
      if (rank_tiers.empty()) { rank_tiers.assign(options.ranks, ops::current_device_tier()); }
      loading::apply_rank_policies(bindings, rank_tiers);
 diff --git a/src/models/qwen3_5/load/bindings.h b/src/models/qwen3_5/load/bindings.h
-index 79a0f52f..c4c41f1c 100644
+index 3effe5d4..4570b158 100644
 --- a/src/models/qwen3_5/load/bindings.h
 +++ b/src/models/qwen3_5/load/bindings.h
-@@ -184,6 +184,7 @@ void bind_dflash2(Bindings& bindings, DraftWeights& weights, const DraftConfig&
+@@ -206,6 +206,7 @@ void bind_dflash2(Bindings& bindings, DraftWeights& weights, const DraftConfig&
                                              std::uint32_t public_tokens);
  // --lm-head-q4/q6, --embedding-q4/q6 and --mtp-experts-q4: validate the combination and request
  // the load-time transcodes on the selected parameters.
@@ -556,7 +556,7 @@ index 1d125290..58e49dac 100644
              (moe && format == QType::Q8_G32_FP16) ||
              (dense && (format == QType::NVFP4 || format == QType::FP8_E4M3FN_ROW_BF16 ||
 diff --git a/tests/artifact/test_materialization.cpp b/tests/artifact/test_materialization.cpp
-index aeac549b..8432221c 100644
+index b0eab015..276eb0ab 100644
 --- a/tests/artifact/test_materialization.cpp
 +++ b/tests/artifact/test_materialization.cpp
 @@ -2,6 +2,7 @@
@@ -567,7 +567,7 @@ index aeac549b..8432221c 100644
  #include "artifact/views.h"
  #include "core/device.h"
  #include "core/device_buffer.h"
-@@ -684,6 +685,118 @@ void pipeline_rank_placement() {
+@@ -731,6 +732,118 @@ void pipeline_rank_placement() {
      }
  }
  
@@ -686,7 +686,7 @@ index aeac549b..8432221c 100644
  } // namespace
  
  int main(int argc, char** argv) {
-@@ -720,6 +833,7 @@ int main(int argc, char** argv) {
+@@ -767,6 +880,7 @@ int main(int argc, char** argv) {
          std::cout << "artifact materialization CUDA fault injection skipped (no --wrap)\n";
  #endif
          staging_reuse(device);

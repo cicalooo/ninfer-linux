@@ -1,42 +1,35 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: cicalooo <153059103+cicalooo@users.noreply.github.com>
-Date: Wed, 25 Nov 2026 22:48:46 +1100
-Subject: [PATCH] feat: add Qwen3.5 9B GDN gating and CausalD256H16Kv4
+From 064d70982ba95c984262629a02e781c9197fee46 Mon Sep 17 00:00:00 2001
+From: cicalooo <cicalooo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:18:33 +1100
+Subject: [PATCH 2/3] feat: Qwen3.5 9B GDN gating and CausalD256H16Kv4
  attention support
 
-- Add Bf16Gdn9Geometry ([32, 4096]) MMA schedules, kernels, and wrapper
-  validation for 9B GDN gating projections.
-- Add CausalD256H16Kv4 (16 query heads / 4 KV heads) causal softmax
-  attention geometry and pass kv_heads where query-head count overlaps
-  with CausalD256H16Kv2.
-- Allow non-BF16 encoded block formats in tools/convert/gguf_blocks.py
-  gdn_control_source (dequantized to BF16).
 ---
  .../bf16/bf16_gdn_gating_proj_gemm_mma.cuh    |  7 ++
- .../bf16/bf16_gdn_gating_proj_kernels.cu      | 73 +++++++++++++++++++
+ .../bf16/bf16_gdn_gating_proj_kernels.cu      | 72 +++++++++++++++++++
  .../bf16/bf16_gdn_gating_proj_kernels.h       | 21 ++++++
  .../bf16/bf16_gdn_gating_proj_plan.cpp        | 54 ++++++++++++--
  .../causal_cache/causal_softmax_attention.cpp | 38 +++++-----
  .../dense/causal_cache/fp8/prompt.cu          |  2 +-
- .../dense/causal_cache/fp8/small_t.cpp        |  9 ++-
+ .../dense/causal_cache/fp8/small_t.cpp        |  9 +--
  .../dense/causal_cache/geometry.cuh           | 15 +++-
  .../causal_cache/int8/small_t_dispatch.cpp    |  2 +
  .../dense/causal_cache/k8v4/prompt.cu         |  2 +-
- .../dense/causal_cache/k8v4/small_t.cpp       |  9 ++-
+ .../dense/causal_cache/k8v4/small_t.cpp       |  9 +--
  .../dense/causal_cache/nvfp4/prompt.cu        |  2 +-
  .../dense/causal_cache/nvfp4/prompt_fast.cu   |  2 +-
- .../dense/causal_cache/nvfp4/small_t.cpp      |  9 ++-
+ .../dense/causal_cache/nvfp4/small_t.cpp      |  9 +--
  .../dense/causal_cache/prompt.cpp             |  4 +-
  .../dense/causal_cache/route.h                |  3 +-
- .../dense/causal_cache/small_t.cpp            | 17 +++--
+ .../dense/causal_cache/small_t.cpp            | 17 ++---
  src/ops/softmax_attention/sources.cmake       |  6 +-
  src/ops/weight_input.cpp                      |  6 +-
- src/ops/wrapper/gdn_gating_proj.cpp           | 53 ++++++++++----
+ src/ops/wrapper/gdn_gating_proj.cpp           | 53 +++++++++-----
  tools/convert/gguf_blocks.py                  |  6 +-
- 21 files changed, 266 insertions(+), 74 deletions(-)
+ 21 files changed, 265 insertions(+), 74 deletions(-)
 
 diff --git a/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh b/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh
-index 09746a10..143dbecd 100644
+index 0e6c587b..b7b3088d 100644
 --- a/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh
 +++ b/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh
 @@ -48,8 +48,15 @@ struct Bf16Gdn35Geometry {
@@ -56,7 +49,7 @@ index 09746a10..143dbecd 100644
  __device__ __forceinline__ int bf16_gdn_swizzle(int row, int col) {
      return (col & ~63) + gemm_swz64(row, col & 63);
 diff --git a/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.cu b/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.cu
-index 8363eab3..8cc36277 100644
+index 364e0b41..322b826c 100644
 --- a/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.cu
 +++ b/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.cu
 @@ -37,6 +37,9 @@ constexpr int k35N           = 32;
@@ -83,8 +76,8 @@ index 8363eab3..8cc36277 100644
  // CTAs of one cooperative split-K kernel the current device holds per SM, the lesser of its
  // full-tile and predicated forms: the occupancy of the compiled kernel (its registers, block size
  // and shared memory) on that device, so a Turing SM's 64 KiB of shared memory and an sm_86 SM's
-@@ -653,6 +663,69 @@ void bf16_gdn_gating_proj_35_mma_unsplit_launch(Bf16GdnGatingTokenVariant varian
-                                                            nullptr, g, beta, stream);
+@@ -599,6 +609,68 @@ void bf16_gdn_gating_proj_35_mma_unsplit_launch(Bf16GdnGatingTokenVariant varian
+                                                            dt_bias, nullptr, g, beta, stream);
  }
  
 +bool bf16_gdn_gating_proj_9_mma_split16_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
@@ -96,7 +89,7 @@ index 8363eab3..8cc36277 100644
 +    require_shape9(a_weight, "a_weight");
 +    require_shape9(b_weight, "b_weight");
 +    return launch_bf16_prefill_mma<Bf16Gdn9Geometry, 16, 8>(
-+        variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g, beta,
++        variant, x, a_weight, b_weight, A_log, dt_bias, workspace, g, beta,
 +        stream, multiprocessor_count);
 +}
 +
@@ -109,7 +102,7 @@ index 8363eab3..8cc36277 100644
 +    require_shape9(a_weight, "a_weight");
 +    require_shape9(b_weight, "b_weight");
 +    return launch_bf16_prefill_mma<Bf16Gdn9Geometry, 8, 8>(
-+        variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g, beta,
++        variant, x, a_weight, b_weight, A_log, dt_bias, workspace, g, beta,
 +        stream, multiprocessor_count);
 +}
 +
@@ -122,7 +115,7 @@ index 8363eab3..8cc36277 100644
 +    require_shape9(a_weight, "a_weight");
 +    require_shape9(b_weight, "b_weight");
 +    return launch_bf16_prefill_mma<Bf16Gdn9Geometry, 4, 8>(
-+        variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g, beta,
++        variant, x, a_weight, b_weight, A_log, dt_bias, workspace, g, beta,
 +        stream, multiprocessor_count);
 +}
 +
@@ -135,7 +128,7 @@ index 8363eab3..8cc36277 100644
 +    require_shape9(a_weight, "a_weight");
 +    require_shape9(b_weight, "b_weight");
 +    return launch_bf16_prefill_mma<Bf16Gdn9Geometry, 2, 8>(
-+        variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g, beta,
++        variant, x, a_weight, b_weight, A_log, dt_bias, workspace, g, beta,
 +        stream, multiprocessor_count);
 +}
 +
@@ -145,8 +138,7 @@ index 8363eab3..8cc36277 100644
 +                                               Tensor& g, Tensor& beta, cudaStream_t stream) {
 +    require_shape9(a_weight, "a_weight");
 +    require_shape9(b_weight, "b_weight");
-+    (void)launch_bf16_prefill_mma<Bf16Gdn9Geometry, 1, 8>(variant, x, nullptr, 0.0F, nullptr,
-+                                                          a_weight, b_weight, A_log, dt_bias,
++    (void)launch_bf16_prefill_mma<Bf16Gdn9Geometry, 1, 8>(variant, x, a_weight, b_weight, A_log, dt_bias,
 +                                                          nullptr, g, beta, stream);
 +}
 +
@@ -154,10 +146,10 @@ index 8363eab3..8cc36277 100644
                                                             std::int32_t split_k) noexcept {
      if (geometry35) {
 diff --git a/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.h b/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.h
-index 73d57fda..28bca7a3 100644
+index 58d84e13..20565bb0 100644
 --- a/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.h
 +++ b/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.h
-@@ -94,4 +94,25 @@ void bf16_gdn_gating_proj_35_mma_unsplit_launch(Bf16GdnGatingTokenVariant varian
+@@ -96,4 +96,25 @@ void bf16_gdn_gating_proj_35_mma_unsplit_launch(Bf16GdnGatingTokenVariant varian
                                                  const Tensor& A_log, const Tensor& dt_bias,
                                                  Tensor& g, Tensor& beta, cudaStream_t stream);
  
@@ -184,10 +176,10 @@ index 73d57fda..28bca7a3 100644
 +
  } // namespace ninfer::ops::detail
 diff --git a/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.cpp b/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.cpp
-index da182554..f7fda44f 100644
+index ceeeeaed..1e3ff2ec 100644
 --- a/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.cpp
 +++ b/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.cpp
-@@ -188,6 +188,10 @@ bool is_35(const Bf16GdnGatingProblem& problem) noexcept {
+@@ -189,6 +189,10 @@ bool is_35(const Bf16GdnGatingProblem& problem) noexcept {
      return problem.heads == 32 && problem.input_rows == 2048;
  }
  
@@ -198,7 +190,7 @@ index da182554..f7fda44f 100644
  bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
      switch (schedule) {
      case Bf16GdnGatingScheduleId::MmaCooperativeSplit32:
-@@ -207,7 +211,7 @@ bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
+@@ -208,7 +212,7 @@ bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
  }
  
  std::int32_t mma_tile_cols(const Bf16GdnGatingProblem& problem) noexcept {
@@ -207,7 +199,7 @@ index da182554..f7fda44f 100644
  }
  
  std::int32_t schedule_split_k(Bf16GdnGatingScheduleId schedule) {
-@@ -284,6 +288,25 @@ bool candidate_is_legal(Bf16GdnGatingScheduleId schedule, const Bf16GdnGatingPro
+@@ -285,6 +289,25 @@ bool candidate_is_legal(Bf16GdnGatingScheduleId schedule, const Bf16GdnGatingPro
              return false;
          }
      }
@@ -233,7 +225,7 @@ index da182554..f7fda44f 100644
  
      switch (schedule) {
      case Bf16GdnGatingScheduleId::SimtWarpRowC4:
-@@ -331,6 +354,9 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
+@@ -332,6 +355,9 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
          if (is_35(problem)) {
              bf16_gdn_gating_proj_35_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
                                                         A_log, dt_bias, g, beta, execution.stream);
@@ -243,7 +235,7 @@ index da182554..f7fda44f 100644
          } else {
              bf16_gdn_gating_proj_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
                                                      A_log, dt_bias, g, beta, execution.stream);
-@@ -368,15 +394,25 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
+@@ -369,15 +395,25 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
              execution.multiprocessor_count, execution.stream));
          return;
      case Bf16GdnGatingScheduleId::MmaCooperativeSplit16:
@@ -272,7 +264,7 @@ index da182554..f7fda44f 100644
          } else {
              finish_cooperative(bf16_gdn_gating_proj_mma_split8_launch(
                  plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-@@ -388,6 +424,10 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
+@@ -389,6 +425,10 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
              finish_cooperative(bf16_gdn_gating_proj_35_mma_split4_launch(
                  plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
                  execution.multiprocessor_count, execution.stream));
@@ -283,7 +275,7 @@ index da182554..f7fda44f 100644
          } else {
              finish_cooperative(bf16_gdn_gating_proj_mma_split4_launch(
                  plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-@@ -399,6 +439,10 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
+@@ -400,6 +440,10 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
              finish_cooperative(bf16_gdn_gating_proj_35_mma_split2_launch(
                  plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
                  execution.multiprocessor_count, execution.stream));
@@ -294,7 +286,7 @@ index da182554..f7fda44f 100644
          } else {
              finish_cooperative(bf16_gdn_gating_proj_mma_split2_launch(
                  plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-@@ -468,7 +512,7 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
+@@ -469,7 +513,7 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
  
  bool bf16_gdn_gating_admits(const Bf16GdnGatingProblem& problem) noexcept {
      if (problem.cols < 1) { return false; }
@@ -304,10 +296,10 @@ index da182554..f7fda44f 100644
  
  Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
 diff --git a/src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp b/src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp
-index 37264b19..a87c96bb 100644
+index 2d8587d5..048c6da6 100644
 --- a/src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp
 +++ b/src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp
-@@ -330,12 +330,13 @@ struct SmallTTileWorkspace {
+@@ -329,12 +329,13 @@ struct SmallTTileWorkspace {
  // The partials and per-tile metadata of the parallel query tiles over `width` columns.
  template <class Allocator>
  SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::int32_t q_heads,
@@ -324,7 +316,7 @@ index 37264b19..a87c96bb 100644
      SmallTWorkspace partial =
          allocate_small_t_workspace(workspace, q_heads, tile_width, splits, tiles);
      Tensor valid = workspace.alloc(DType::I32, {tiles});
-@@ -345,8 +346,9 @@ SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::i
+@@ -344,8 +345,9 @@ SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::i
  
  template <typename Launch>
  void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceArena& workspace,
@@ -336,7 +328,7 @@ index 37264b19..a87c96bb 100644
      for (std::int32_t begin = 0; begin < q.ne[2];
           begin +=
           causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope)) {
-@@ -354,8 +356,8 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
+@@ -353,8 +355,8 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
              causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope),
              q.ne[2] - begin);
          auto chunk_scope = workspace.scope();
@@ -347,7 +339,7 @@ index 37264b19..a87c96bb 100644
          SmallTWorkspace partial = allocate_small_t_workspace(workspace, q.ne[1], count, splits, 1);
          Tensor q_chunk          = q.slice(2, begin, count);
          Tensor position_chunk   = positions.slice(0, begin, count);
-@@ -379,7 +381,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
+@@ -378,7 +380,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                                               stream);
          auto tile_scope = workspace.scope();
          SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
@@ -356,7 +348,7 @@ index 37264b19..a87c96bb 100644
          detail::causal_attention_small_t_tiles_launch(
              q, positions, valid_columns.data == nullptr ? nullptr : &valid_columns, &table_rows,
              scale, cache, envelope, tile, tiles.valid, tiles.rows, tiles.partial.acc,
-@@ -394,7 +396,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
+@@ -393,7 +395,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                                               q.ne[2] - begin);
          auto chunk_scope          = workspace.scope();
          const std::int32_t splits = detail::causal_attention_split_capacity(
@@ -365,7 +357,7 @@ index 37264b19..a87c96bb 100644
          SmallTWorkspace partial =
              allocate_small_t_workspace(workspace, q.ne[1], count, splits, q.ne[3]);
          detail::causal_attention_small_t_launch(q, k, v, positions, valid_columns, table_rows,
-@@ -414,7 +416,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
+@@ -413,7 +415,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
          tile > 0) {
          auto tile_scope = workspace.scope();
          SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
@@ -374,7 +366,7 @@ index 37264b19..a87c96bb 100644
          detail::causal_attention_small_t_tiles_launch(
              q, positions, nullptr, nullptr, scale, single_row_paged_kv_batch_view(cache), envelope,
              tile, tiles.valid, tiles.rows, tiles.partial.acc, tiles.partial.m, tiles.partial.l,
-@@ -422,7 +424,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
+@@ -421,7 +423,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
          return;
      }
      for_each_small_t_chunk(
@@ -383,7 +375,7 @@ index 37264b19..a87c96bb 100644
          [&](std::int32_t, std::int32_t, const Tensor& q_chunk, const Tensor& position_chunk,
              SmallTWorkspace& partial, Tensor& out_chunk) {
              detail::causal_attention_cached_small_t_launch(q_chunk, position_chunk, scale, cache,
-@@ -653,7 +655,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
+@@ -652,7 +654,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
  
      const auto chunk_capacity = [&](std::int32_t width) {
          const std::int32_t splits = detail::causal_attention_split_capacity(
@@ -392,7 +384,7 @@ index 37264b19..a87c96bb 100644
          WorkspaceLayoutBuilder layout;
          (void)allocate_small_t_workspace(layout, q_heads, width, splits, batch_size);
          return layout.peak_bytes(1);
-@@ -668,8 +670,8 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
+@@ -667,8 +669,8 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
                  q_heads, width, batch_size, cache_storage);
              tile > 0) {
              WorkspaceLayoutBuilder layout;
@@ -403,7 +395,7 @@ index 37264b19..a87c96bb 100644
              return layout.peak_bytes(1);
          }
          for (std::int32_t begin = 0; begin < width;
-@@ -844,8 +846,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+@@ -843,8 +845,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
          return;
      }
      if (route == detail::CausalAttentionRoute::SmallT) {
@@ -414,7 +406,7 @@ index 37264b19..a87c96bb 100644
          SmallTWorkspace partial =
              allocate_small_t_workspace(workspace, q.ne[1], width, splits, batch);
          // Only the shared BF16/INT8-family reducer carries a gate; its epilogue rounds exactly as
-@@ -975,8 +977,8 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
+@@ -973,8 +975,8 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
          return;
      }
      if (route == detail::CausalAttentionRoute::SmallT) {
@@ -791,7 +783,7 @@ index 58e49dac..a3dca12a 100644
      const auto second = prepare_linear_weight(b);
      require(first.weight.qtype == QType::BF16 && second.weight.qtype == QType::BF16,
 diff --git a/src/ops/wrapper/gdn_gating_proj.cpp b/src/ops/wrapper/gdn_gating_proj.cpp
-index 328e5347..d51a7e5b 100644
+index 9ed53a2c..94ca75de 100644
 --- a/src/ops/wrapper/gdn_gating_proj.cpp
 +++ b/src/ops/wrapper/gdn_gating_proj.cpp
 @@ -58,9 +58,32 @@ GdnControlParentGeometry require_bf16_parent(const Weight& parent) {
@@ -847,7 +839,7 @@ index 328e5347..d51a7e5b 100644
      require_execution(execution, op);
  
      detail::bf16_gdn_gating_dispatch(x, a_weight, b_weight, A_log, dt_bias, ws, g, beta, execution);
-@@ -145,15 +167,14 @@ void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
+@@ -146,15 +168,14 @@ void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
      if (!(eps > 0.0F) || !std::isfinite(eps)) {
          throw std::invalid_argument("gdn_norm_gating_proj: eps must be positive and finite");
      }
@@ -872,10 +864,10 @@ index 328e5347..d51a7e5b 100644
  
      detail::bf16_gdn_norm_gating_dispatch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
 diff --git a/tools/convert/gguf_blocks.py b/tools/convert/gguf_blocks.py
-index f5803750..62ba8e19 100644
+index b58c9abe..cabb05f3 100644
 --- a/tools/convert/gguf_blocks.py
 +++ b/tools/convert/gguf_blocks.py
-@@ -70,7 +70,7 @@ from .ternary import (
+@@ -71,7 +71,7 @@ from .ternary import (
  
  MTP_BLOCK = LAYERS
  # The storage the GDN controls may have (gdn_control_source).
@@ -884,7 +876,7 @@ index f5803750..62ba8e19 100644
  # The storage the output head may have: stored blocks, or BF16 words (bf16_source).
  HEAD_TYPES = ("blocks", "BF16")
  
-@@ -577,9 +577,9 @@ def head_source(gguf: GGUFFile) -> tuple[LogicalSource, bool]:
+@@ -578,9 +578,9 @@ def head_source(gguf: GGUFFile) -> tuple[LogicalSource, bool]:
  
  def gdn_control_source(gguf: GGUFFile, tensor: str) -> LogicalSource:
      """A GDN A/B control as its BF16 operand, its value heads in the grouped order: BF16 words
@@ -898,3 +890,4 @@ index f5803750..62ba8e19 100644
              torch.from_numpy(np.ascontiguousarray(values)).to(torch.bfloat16), tensor
 -- 
 2.56.1
+
