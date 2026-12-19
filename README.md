@@ -2,23 +2,22 @@
 
 Prebuilt **Linux x64** [NInfer-all](https://github.com/iamwavecut/ninfer-all) CLI (`sm_86` focus) for people who do not want to compile CUDA kernels.
 
-This build is upstream `ninfer-all` [`23286686`](https://github.com/iamwavecut/ninfer-all/commit/2328668663467eb472004ee222cdf4e29866863e) (`master`, release `2026-12-19.4`) plus three patches, applied in order with `git am`. Upstream now reads **v4 artifacts** (v3 loading preserved), so current v4 packages (e.g. `WaveCut/Qwen4-35B-A3B-Uncensored-DealignAI-Q4_K_M-NInfer-all`) load alongside v3:
+This build is upstream `ninfer-all` [`3fa9fc8e`](https://github.com/iamwavecut/ninfer-all/commit/3fa9fc8e3252d522da861655aa624044b6bdc6be) (`master`, just past release `2026-12-19.6`) plus two patches, applied in order with `git am`. Upstream reads **v4 artifacts** (v3 loading preserved) and now runs Meta's **Muse Glimmer 1.5 30B**, so current v4 packages (e.g. `WaveCut/Qwen4-35B-A3B-Uncensored-DealignAI-Q4_K_M-NInfer-all`, `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4`) load alongside v3:
 
 | Patch | What it adds |
 |---|---|
 | [`0001-t5-prism-compat.patch`](patches/0001-t5-prism-compat.patch) | `t5_g128_fp16` / `ternary_row_k128_v1` + `prism_hadamard` parsing; lossless load-time transcode of `t5_g128_fp16` to `t2_g128_fp16` (`jgamboa` Ternary Bonsai 2 / 2.5 27B artifacts) |
 | [`0002-qwen35-9b-geometry.patch`](patches/0002-qwen35-9b-geometry.patch) | Qwen3.5 9B: `Bf16Gdn9Geometry` (`[32, 4096]` GDN gating) and `CausalD256H16Kv4` attention; non-BF16 `gdn_control_source` conversion in `tools/convert/gguf_blocks.py` |
-| [`0003-video-fps.patch`](patches/0003-video-fps.patch) | `--video-fps N` (`0 < N <= 8`) on `ninfer` and `ninfer-serve`: video sampling rate for Qwen3.x **and Qwen4** media instead of the fixed 2 fps |
+| `0003-video-fps.patch` | **Retired — fully noop.** Removed from this tree and from the build; do not apply. `--video-fps` is intentionally absent (`error: unknown argument: --video-fps`) |
 
-`ninfer --version` prints `ninfer 2026-12-19.4+2026-12-19.4-5-ga04895f9 (nvcc 13.5.79, 86)`.
+`ninfer --version` prints `ninfer 2026-12-19.4+2026-12-19.4-29-g9d34edf1 (nvcc 13.5.79, 86)`.
 
 ## Highlights in this release
 
 - **Qwen4-35B-A3B** (upstream): vision (images **and** video), MTP block, DFlash2 drafter, external n-gram table (`--ngram-table`), host / disk expert residency. Abliterated and uncensored community artifacts load as-is, e.g. `SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3`.
-- **Upstream since the last release (818 commits):** v4 artifact packages with v3 loading preserved (binary section framing, integrity checks, expert/table profiles), Mistral5/Flint/Edge0 families, KV host tier and persistent prefix cache (`--prefix-cache-file`), up to 64 concurrent requests, request parking, model suspend / resume for Qwen3.5-family models, `--adaptive-mtp`, context lookup drafting, faster decode.
-- **`--video-fps` is applied again** (patch 0003), now also for Qwen4.
-- **Verified on an RTX 3090 host:** `sm_86` multicall built and installed; `tools/artifact/inspect.py` parses the v4 DealignAI artifact (`version: 4`, `qwen4-35b-a3b-uncensored-dealignai`, 1,278 objects); `ninfer --help` and `--video-fps` bounds parsing check out (`99` rejected, `2.5` accepted). No generation was run for this release build (GPU busy with a running serve), and `ninfer_artifact_materialization_test` OOMs while that serve holds 22 GiB.
-- **Build note:** upstream `mistral5` `*_real_test` targets do not compile at `23286686` (`tests/models/mistral5/real_load.h` calls `load()` with the wrong arity), so build the app target (`ninfer-multicall`) rather than `all`.
+- **Upstream since the last release:** Muse Glimmer 1.5 30B support (text, vision tower, DFlash2 drafter, ablation component, NVFP4 on pre-Ampere/Ampere schedules; measured upstream on RTX 3090/5090), the `mistral5` real-load test fix, and nano-group speed/contention fixes.
+- **Patch 0003 (`--video-fps`) is retired and fully noop** — deleted from this tree; the CLI rejects `--video-fps` as an unknown argument.
+- **Verified on an RTX 3090 host:** `sm_86` multicall built and installed; `tools/artifact/inspect.py` parses the Muse Glimmer v4 artifact (`version: 4`, `MuseGlimmerForCausalLM` + vision/dflash2 components, 1,474 objects); `ctest` passes `ninfer_artifact_reader_test`, `ninfer_qwen3_5_loading_test`, `ninfer_muse_frontend_test`, `ninfer_muse_kernels_test`, and `ninfer_muse_vision_kernels_test` (5/5). No generation was run for this release build.
 - **Single `sm_86` engine for all `ninfer-all` models:** Qwen3.5 / 3.6 / 3.8 (dense, MoE, Flash-Next), Qwen4, Gemma 4, Inkling 2, DeepSeek-V4.1-Flash, Flint, Edge0, Ternary Bonsai 2 / 2.5.
 - **True video & image vision (self-contained):** FFmpeg `9.0.2` (LGPL-2.1+) and `dav1d 1.5.4` (BSD-2-Clause) are compiled and statically linked into `ninfer-multicall`; no external FFmpeg shared libraries are required.
 
@@ -75,7 +74,7 @@ Serve (example with vision and MTP):
 /opt/ninfer/ninfer-serve /path/to/model.ninfer \
   --host 127.0.0.1 --port 8080 \
   --max-context 65536 --kv-dtype int8 \
-  --spec mtp --draft-tokens 3 --adaptive-mtp --vision --video-fps 2
+  --spec mtp --draft-tokens 3 --adaptive-mtp --vision
 ```
 
 Qwen4-35B-A3B needs its n-gram table and picks its own drafting (MTP, two tokens a round, plus context lookup) when `--spec` is not given:
@@ -88,7 +87,9 @@ Qwen4-35B-A3B needs its n-gram table and picks its own drafting (MTP, two tokens
 
 Invoke the CLI as `ninfer`, not `ninfer-multicall`. The multicall binary dispatches on `argv[0]`.
 
-> **Note for `t5_g128_fp16` artifacts:** `patches/0002-t5-prism-compat.patch` losslessly unpacks `t5_g128_fp16` weights to `t2_g128_fp16` on device at load time (+~1.1 GiB VRAM on a 27B ternary model). `--embedding-residency host` is not supported for `t5_g128_fp16` artifacts; use default device residency.
+> **Note for `t5_g128_fp16` artifacts:** `patches/0001-t5-prism-compat.patch` losslessly unpacks `t5_g128_fp16` weights to `t2_g128_fp16` on device at load time (+~1.1 GiB VRAM on a 27B ternary model). `--embedding-residency host` is not supported for `t5_g128_fp16` artifacts; use default device residency.
+
+Muse Glimmer 1.5 30B NVFP4 v4 artifacts load with the plain model path (vision/dflash2 components are in-container), e.g. `/opt/ninfer/ninfer Muse-Glimmer-1.5-30B-…-ninferall-v4.ninfer --prompt …`.
 
 ## Rebuild (this tree)
 
@@ -97,10 +98,10 @@ The published `sm_86` binary was compiled on an RTX 3090 host (Arch Linux, CUDA 
 ```bash
 # Prerequisites on Arch: cuda, meson, nasm, ninja, cmake, pkgconf, curl, zlib, gcc
 git clone https://github.com/iamwavecut/ninfer-all.git && cd ninfer-all
-git checkout -b sm86-20261219 2328668663467eb472004ee222cdf4e29866863e
+git checkout -b sm86-20261219-glimmer 3fa9fc8e3252d522da861655aa624044b6bdc6be
+# NOTE: 0003-video-fps is retired/noop — intentionally not applied
 git am /path/to/ninfer-linux/patches/0001-t5-prism-compat.patch \
-       /path/to/ninfer-linux/patches/0002-qwen35-9b-geometry.patch \
-       /path/to/ninfer-linux/patches/0003-video-fps.patch
+       /path/to/ninfer-linux/patches/0002-qwen35-9b-geometry.patch
 ./scripts/fetch-media-sources.sh
 
 export CC=/usr/bin/gcc CXX=/usr/bin/g++ CUDACXX=/opt/cuda/bin/nvcc CUDAHOSTCXX=/usr/bin/g++
@@ -109,9 +110,8 @@ cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_HOST_COMPILER="$CUDAHOSTCXX" -DCMAKE_CUDA_ARCHITECTURES=86 \
   -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=ON -DNINFER_BUILD_BENCHMARKS=OFF -DNINFER_MULTICALL=ON
 cmake --build build-sm86 --parallel 8 --target ninfer-multicall
-# upstream mistral5 real tests do not compile at this commit; build/run specific tests:
-cmake --build build-sm86 --parallel 8 --target ninfer_artifact_materialization_test ninfer_artifact_reader_test ninfer_qwen3_5_loading_test
-ctest --test-dir build-sm86 -R 'materialization|reader|qwen3_5_loading' --timeout 300
+cmake --build build-sm86 --parallel 8 --target ninfer_tests
+ctest --test-dir build-sm86 -R 'ninfer_muse_frontend_test|ninfer_muse_kernels_test|ninfer_muse_vision_kernels_test|ninfer_qwen3_5_loading_test|ninfer_artifact_reader_test' --timeout 300
 ```
 
 ## License
