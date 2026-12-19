@@ -1,4 +1,4 @@
-From 064d70982ba95c984262629a02e781c9197fee46 Mon Sep 17 00:00:00 2001
+From eccf3ed15d4dbf6c5202e047aed450f299dfc31c Mon Sep 17 00:00:00 2001
 From: cicalooo <cicalooo@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 22:18:33 +1100
 Subject: [PATCH 2/3] feat: Qwen3.5 9B GDN gating and CausalD256H16Kv4
@@ -22,11 +22,11 @@ Subject: [PATCH 2/3] feat: Qwen3.5 9B GDN gating and CausalD256H16Kv4
  .../dense/causal_cache/prompt.cpp             |  4 +-
  .../dense/causal_cache/route.h                |  3 +-
  .../dense/causal_cache/small_t.cpp            | 17 ++---
- src/ops/softmax_attention/sources.cmake       |  6 +-
+ src/ops/softmax_attention/sources.cmake       |  9 ++-
  src/ops/weight_input.cpp                      |  6 +-
  src/ops/wrapper/gdn_gating_proj.cpp           | 53 +++++++++-----
  tools/convert/gguf_blocks.py                  |  6 +-
- 21 files changed, 265 insertions(+), 74 deletions(-)
+ 21 files changed, 268 insertions(+), 74 deletions(-)
 
 diff --git a/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh b/src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh
 index 0e6c587b..b7b3088d 100644
@@ -296,10 +296,10 @@ index ceeeeaed..1e3ff2ec 100644
  
  Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
 diff --git a/src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp b/src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp
-index 2d8587d5..048c6da6 100644
+index 14ed5751..4918c58a 100644
 --- a/src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp
 +++ b/src/ops/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp
-@@ -329,12 +329,13 @@ struct SmallTTileWorkspace {
+@@ -331,12 +331,13 @@ struct SmallTTileWorkspace {
  // The partials and per-tile metadata of the parallel query tiles over `width` columns.
  template <class Allocator>
  SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::int32_t q_heads,
@@ -316,7 +316,7 @@ index 2d8587d5..048c6da6 100644
      SmallTWorkspace partial =
          allocate_small_t_workspace(workspace, q_heads, tile_width, splits, tiles);
      Tensor valid = workspace.alloc(DType::I32, {tiles});
-@@ -344,8 +345,9 @@ SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::i
+@@ -346,8 +347,9 @@ SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::i
  
  template <typename Launch>
  void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceArena& workspace,
@@ -328,7 +328,7 @@ index 2d8587d5..048c6da6 100644
      for (std::int32_t begin = 0; begin < q.ne[2];
           begin +=
           causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope)) {
-@@ -353,8 +355,8 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
+@@ -355,8 +357,8 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
              causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope),
              q.ne[2] - begin);
          auto chunk_scope = workspace.scope();
@@ -339,7 +339,7 @@ index 2d8587d5..048c6da6 100644
          SmallTWorkspace partial = allocate_small_t_workspace(workspace, q.ne[1], count, splits, 1);
          Tensor q_chunk          = q.slice(2, begin, count);
          Tensor position_chunk   = positions.slice(0, begin, count);
-@@ -378,7 +380,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
+@@ -380,7 +382,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                                               stream);
          auto tile_scope = workspace.scope();
          SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
@@ -348,7 +348,7 @@ index 2d8587d5..048c6da6 100644
          detail::causal_attention_small_t_tiles_launch(
              q, positions, valid_columns.data == nullptr ? nullptr : &valid_columns, &table_rows,
              scale, cache, envelope, tile, tiles.valid, tiles.rows, tiles.partial.acc,
-@@ -393,7 +395,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
+@@ -395,7 +397,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                                               q.ne[2] - begin);
          auto chunk_scope          = workspace.scope();
          const std::int32_t splits = detail::causal_attention_split_capacity(
@@ -357,7 +357,7 @@ index 2d8587d5..048c6da6 100644
          SmallTWorkspace partial =
              allocate_small_t_workspace(workspace, q.ne[1], count, splits, q.ne[3]);
          detail::causal_attention_small_t_launch(q, k, v, positions, valid_columns, table_rows,
-@@ -413,7 +415,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
+@@ -415,7 +417,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
          tile > 0) {
          auto tile_scope = workspace.scope();
          SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
@@ -366,7 +366,7 @@ index 2d8587d5..048c6da6 100644
          detail::causal_attention_small_t_tiles_launch(
              q, positions, nullptr, nullptr, scale, single_row_paged_kv_batch_view(cache), envelope,
              tile, tiles.valid, tiles.rows, tiles.partial.acc, tiles.partial.m, tiles.partial.l,
-@@ -421,7 +423,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
+@@ -423,7 +425,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
          return;
      }
      for_each_small_t_chunk(
@@ -375,7 +375,7 @@ index 2d8587d5..048c6da6 100644
          [&](std::int32_t, std::int32_t, const Tensor& q_chunk, const Tensor& position_chunk,
              SmallTWorkspace& partial, Tensor& out_chunk) {
              detail::causal_attention_cached_small_t_launch(q_chunk, position_chunk, scale, cache,
-@@ -652,7 +654,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
+@@ -672,7 +674,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
  
      const auto chunk_capacity = [&](std::int32_t width) {
          const std::int32_t splits = detail::causal_attention_split_capacity(
@@ -384,7 +384,7 @@ index 2d8587d5..048c6da6 100644
          WorkspaceLayoutBuilder layout;
          (void)allocate_small_t_workspace(layout, q_heads, width, splits, batch_size);
          return layout.peak_bytes(1);
-@@ -667,8 +669,8 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
+@@ -687,8 +689,8 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
                  q_heads, width, batch_size, cache_storage);
              tile > 0) {
              WorkspaceLayoutBuilder layout;
@@ -395,7 +395,7 @@ index 2d8587d5..048c6da6 100644
              return layout.peak_bytes(1);
          }
          for (std::int32_t begin = 0; begin < width;
-@@ -843,8 +845,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+@@ -876,8 +878,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
          return;
      }
      if (route == detail::CausalAttentionRoute::SmallT) {
@@ -406,7 +406,7 @@ index 2d8587d5..048c6da6 100644
          SmallTWorkspace partial =
              allocate_small_t_workspace(workspace, q.ne[1], width, splits, batch);
          // Only the shared BF16/INT8-family reducer carries a gate; its epilogue rounds exactly as
-@@ -973,8 +975,8 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
+@@ -1028,8 +1030,8 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
          return;
      }
      if (route == detail::CausalAttentionRoute::SmallT) {
@@ -431,10 +431,10 @@ index 68498111..a3358090 100644
              q, positions, scale, cache, metadata, valid, max_visible_keys, workspace, out, fast,
              stream);
 diff --git a/src/ops/softmax_attention/dense/causal_cache/fp8/small_t.cpp b/src/ops/softmax_attention/dense/causal_cache/fp8/small_t.cpp
-index 004a4248..c617f865 100644
+index 8498a210..f6412e53 100644
 --- a/src/ops/softmax_attention/dense/causal_cache/fp8/small_t.cpp
 +++ b/src/ops/softmax_attention/dense/causal_cache/fp8/small_t.cpp
-@@ -27,8 +27,9 @@ void causal_attention_small_t_fp8_launch_for(const Tensor& q, CacheInput input,
+@@ -28,8 +28,9 @@ void causal_attention_small_t_fp8_launch_for(const Tensor& q, CacheInput input,
                                               Tensor& partial_acc, Tensor& partial_m,
                                               Tensor& partial_l, Tensor& out, cudaStream_t stream) {
      const auto logical_capacity = static_cast<std::int32_t>(envelope.max_visible_keys);
@@ -446,7 +446,7 @@ index 004a4248..c617f865 100644
      const SmallTPartialLaunch partial =
          small_t_partial_launch(q, positions, scale, cache, invocation, logical_capacity, splits,
                                 partial_acc, partial_m, partial_l, stream);
-@@ -73,7 +74,7 @@ void causal_attention_small_t_fp8_launch(
+@@ -80,7 +81,7 @@ void causal_attention_small_t_fp8_launch(
          .partition     = causal_attention_key_partition(envelope, cache),
          .partial_out   = partial_out,
      };
@@ -455,7 +455,7 @@ index 004a4248..c617f865 100644
          causal_attention_small_t_fp8_launch_for<Geometry>(q, input, positions, scale, cache,
                                                            invocation, envelope, partial_acc,
                                                            partial_m, partial_l, out, stream);
-@@ -97,7 +98,7 @@ void causal_attention_cached_small_t_fp8_launch(const Tensor& q, const Tensor& p
+@@ -104,7 +105,7 @@ void causal_attention_cached_small_t_fp8_launch(const Tensor& q, const Tensor& p
          .batch_size    = 1,
          .partition     = causal_attention_key_partition(envelope, batch_cache),
      };
@@ -516,10 +516,10 @@ index c0af840b..02c58aa7 100644
  // share takes its model's measured routes, chunks and tiles.
  [[nodiscard]] inline std::int32_t causal_attention_model_query_heads(std::int32_t query_heads) {
 diff --git a/src/ops/softmax_attention/dense/causal_cache/int8/small_t_dispatch.cpp b/src/ops/softmax_attention/dense/causal_cache/int8/small_t_dispatch.cpp
-index 052655bc..67369a11 100644
+index 1ee5a1ea..9ebceb10 100644
 --- a/src/ops/softmax_attention/dense/causal_cache/int8/small_t_dispatch.cpp
 +++ b/src/ops/softmax_attention/dense/causal_cache/int8/small_t_dispatch.cpp
-@@ -207,6 +207,8 @@ void small_t_i8_load_modules(std::int32_t last) {
+@@ -225,6 +225,8 @@ void small_t_i8_load_modules(std::int32_t last) {
      template void small_t_i8_load_modules<GEOMETRY, INPUT>(std::int32_t);
  NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalAppendInput)
  NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalCachedInput)
@@ -542,10 +542,10 @@ index 7aeef457..609573e3 100644
                                                                      metadata, out, stream);
      });
 diff --git a/src/ops/softmax_attention/dense/causal_cache/k8v4/small_t.cpp b/src/ops/softmax_attention/dense/causal_cache/k8v4/small_t.cpp
-index 76b9dd80..25be404f 100644
+index 87194848..5230d57a 100644
 --- a/src/ops/softmax_attention/dense/causal_cache/k8v4/small_t.cpp
 +++ b/src/ops/softmax_attention/dense/causal_cache/k8v4/small_t.cpp
-@@ -27,8 +27,9 @@ void causal_attention_small_t_k8v4_launch_for(const Tensor& q, CacheInput input,
+@@ -28,8 +28,9 @@ void causal_attention_small_t_k8v4_launch_for(const Tensor& q, CacheInput input,
                                               Tensor& partial_acc, Tensor& partial_m,
                                               Tensor& partial_l, Tensor& out, cudaStream_t stream) {
      const auto logical_capacity = static_cast<std::int32_t>(envelope.max_visible_keys);
@@ -557,7 +557,7 @@ index 76b9dd80..25be404f 100644
      const SmallTPartialLaunch partial =
          small_t_partial_launch(q, positions, scale, cache, invocation, logical_capacity, splits,
                                 partial_acc, partial_m, partial_l, stream);
-@@ -73,7 +74,7 @@ void causal_attention_small_t_k8v4_launch(
+@@ -80,7 +81,7 @@ void causal_attention_small_t_k8v4_launch(
          .partition     = causal_attention_key_partition(envelope, cache),
          .partial_out   = partial_out,
      };
@@ -566,7 +566,7 @@ index 76b9dd80..25be404f 100644
          causal_attention_small_t_k8v4_launch_for<Geometry>(q, input, positions, scale, cache,
                                                             invocation, envelope, partial_acc,
                                                             partial_m, partial_l, out, stream);
-@@ -97,7 +98,7 @@ void causal_attention_cached_small_t_k8v4_launch(const Tensor& q, const Tensor&
+@@ -104,7 +105,7 @@ void causal_attention_cached_small_t_k8v4_launch(const Tensor& q, const Tensor&
          .batch_size    = 1,
          .partition     = causal_attention_key_partition(envelope, batch_cache),
      };
@@ -602,10 +602,10 @@ index 0480c61b..0720264e 100644
                                    max_visible_keys, workspace, out, stream);
      });
 diff --git a/src/ops/softmax_attention/dense/causal_cache/nvfp4/small_t.cpp b/src/ops/softmax_attention/dense/causal_cache/nvfp4/small_t.cpp
-index ca8aaeed..fd201db3 100644
+index 4430f80e..6d36f790 100644
 --- a/src/ops/softmax_attention/dense/causal_cache/nvfp4/small_t.cpp
 +++ b/src/ops/softmax_attention/dense/causal_cache/nvfp4/small_t.cpp
-@@ -27,8 +27,9 @@ void causal_attention_small_t_nvfp4_launch_for(const Tensor& q, CacheInput input
+@@ -28,8 +28,9 @@ void causal_attention_small_t_nvfp4_launch_for(const Tensor& q, CacheInput input
                                               Tensor& partial_acc, Tensor& partial_m,
                                               Tensor& partial_l, Tensor& out, cudaStream_t stream) {
      const auto logical_capacity = static_cast<std::int32_t>(envelope.max_visible_keys);
@@ -617,7 +617,7 @@ index ca8aaeed..fd201db3 100644
      const SmallTPartialLaunch partial =
          small_t_partial_launch(q, positions, scale, cache, invocation, logical_capacity, splits,
                                 partial_acc, partial_m, partial_l, stream);
-@@ -73,7 +74,7 @@ void causal_attention_small_t_nvfp4_launch(
+@@ -80,7 +81,7 @@ void causal_attention_small_t_nvfp4_launch(
          .partition     = causal_attention_key_partition(envelope, cache),
          .partial_out   = partial_out,
      };
@@ -626,7 +626,7 @@ index ca8aaeed..fd201db3 100644
          causal_attention_small_t_nvfp4_launch_for<Geometry>(q, input, positions, scale, cache,
                                                              invocation, envelope, partial_acc,
                                                              partial_m, partial_l, out, stream);
-@@ -97,7 +98,7 @@ void causal_attention_cached_small_t_nvfp4_launch(const Tensor& q, const Tensor&
+@@ -104,7 +105,7 @@ void causal_attention_cached_small_t_nvfp4_launch(const Tensor& q, const Tensor&
          .batch_size    = 1,
          .partition     = causal_attention_key_partition(envelope, batch_cache),
      };
@@ -636,7 +636,7 @@ index ca8aaeed..fd201db3 100644
                                                              invocation, envelope, partial_acc,
                                                              partial_m, partial_l, out, stream);
 diff --git a/src/ops/softmax_attention/dense/causal_cache/prompt.cpp b/src/ops/softmax_attention/dense/causal_cache/prompt.cpp
-index d4ce1902..d84351c8 100644
+index c1c4b520..fa068cf8 100644
 --- a/src/ops/softmax_attention/dense/causal_cache/prompt.cpp
 +++ b/src/ops/softmax_attention/dense/causal_cache/prompt.cpp
 @@ -206,7 +206,7 @@ void causal_attention_prompt_attention_launch(const Tensor& q, const Tensor& pos
@@ -672,10 +672,10 @@ index 2935c8a3..d2681b04 100644
                                               CausalAttentionExecutionEnvelope envelope,
                                               std::int32_t batch_size = 1);
 diff --git a/src/ops/softmax_attention/dense/causal_cache/small_t.cpp b/src/ops/softmax_attention/dense/causal_cache/small_t.cpp
-index 3b3fac34..0a0382e1 100644
+index 78ffcd76..facf6b8a 100644
 --- a/src/ops/softmax_attention/dense/causal_cache/small_t.cpp
 +++ b/src/ops/softmax_attention/dense/causal_cache/small_t.cpp
-@@ -184,12 +184,12 @@ causal_small_t_wave_capacity(std::int32_t capacity, std::int32_t kv_heads, std::
+@@ -187,12 +187,12 @@ causal_small_t_wave_capacity(std::int32_t capacity, std::int32_t kv_heads, std::
  
  } // namespace
  
@@ -691,7 +691,7 @@ index 3b3fac34..0a0382e1 100644
          if (tokens < 1 || tokens > (Geometry::GroupSize == 6 ? 8 : 6) ||
              envelope.min_visible_keys == 0 ||
              envelope.min_visible_keys > envelope.max_visible_keys) {
-@@ -252,7 +252,8 @@ void causal_attention_small_t_launch_for(const Tensor& q, CacheInput input, cons
+@@ -255,7 +255,8 @@ void causal_attention_small_t_launch_for(const Tensor& q, CacheInput input, cons
                                           const void* gate = nullptr) {
      const auto logical_capacity      = static_cast<std::int32_t>(envelope.max_visible_keys);
      const auto implementation_window = static_cast<std::int32_t>(envelope.max_visible_keys);
@@ -701,7 +701,7 @@ index 3b3fac34..0a0382e1 100644
                                                             envelope, invocation.batch_size);
      const bool i8_family = kv_cache_is_int8_family(cache.storage);
      const std::int32_t wave_splits =
-@@ -346,7 +347,7 @@ void causal_attention_small_t_launch(const Tensor& q, const Tensor& k, const Ten
+@@ -359,7 +360,7 @@ void causal_attention_small_t_launch(const Tensor& q, const Tensor& k, const Ten
          // The call's rows were appended before it (causal_softmax_attention).
          const CausalPackedInput input{static_cast<const std::uint8_t*>(cache.k_scale_pages.data),
                                        static_cast<const std::uint8_t*>(cache.v_scale_pages.data)};
@@ -710,7 +710,7 @@ index 3b3fac34..0a0382e1 100644
              causal_attention_small_t_launch_for<Geometry>(q, input, pos, scale, cache, invocation,
                                                            envelope, partial_acc, partial_m,
                                                            partial_l, out, stream, gate);
-@@ -355,7 +356,7 @@ void causal_attention_small_t_launch(const Tensor& q, const Tensor& k, const Ten
+@@ -368,7 +369,7 @@ void causal_attention_small_t_launch(const Tensor& q, const Tensor& k, const Ten
      }
      const CausalAppendInput input{static_cast<const __nv_bfloat16*>(k.data),
                                    static_cast<const __nv_bfloat16*>(v.data)};
@@ -719,7 +719,7 @@ index 3b3fac34..0a0382e1 100644
          causal_attention_small_t_launch_for<Geometry>(q, input, pos, scale, cache, invocation,
                                                        envelope, partial_acc, partial_m, partial_l,
                                                        out, stream, gate);
-@@ -393,7 +394,7 @@ void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos,
+@@ -406,7 +407,7 @@ void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos,
          .partition     = causal_attention_key_partition(envelope, batch_cache),
      };
      const auto launch = [&](auto input) {
@@ -728,7 +728,7 @@ index 3b3fac34..0a0382e1 100644
              causal_attention_small_t_launch_for<Geometry>(q, input, pos, scale, batch_cache,
                                                            invocation, envelope, partial_acc,
                                                            partial_m, partial_l, out, stream);
-@@ -482,7 +483,7 @@ void causal_attention_small_t_tiles_launch(const Tensor& q, const Tensor& positi
+@@ -495,7 +496,7 @@ void causal_attention_small_t_tiles_launch(const Tensor& q, const Tensor& positi
          .partial_out   = partial_out,
      };
      const CausalCachedInput input{};
@@ -738,10 +738,20 @@ index 3b3fac34..0a0382e1 100644
                                                        envelope, partial_acc, partial_m, partial_l,
                                                        out, stream, gate);
 diff --git a/src/ops/softmax_attention/sources.cmake b/src/ops/softmax_attention/sources.cmake
-index 1cfb274f..ac441d1d 100644
+index b65f302e..2af99505 100644
 --- a/src/ops/softmax_attention/sources.cmake
 +++ b/src/ops/softmax_attention/sources.cmake
-@@ -92,11 +92,15 @@ if(NINFER_ARCH_TURING OR NINFER_ARCH_AMPERE OR NINFER_ARCH_BLACKWELL)
+@@ -51,6 +51,9 @@ set(_ninfer_small_t_i8_h24_rows3
+ set(_ninfer_small_t_i8_h16_rows1 W8C2K32)
+ set(_ninfer_small_t_i8_h16_rows2 W8C2K32 W16C1K32)
+ set(_ninfer_small_t_i8_h16_rows3 W6C2K32 W12C1K32 W12C1K64D W24C1K32)
++set(_ninfer_small_t_i8_h16kv4_rows1 W8C2K32)
++set(_ninfer_small_t_i8_h16kv4_rows2 W8C2K32 W16C1K32)
++set(_ninfer_small_t_i8_h16kv4_rows3 W6C2K32 W12C1K32 W12C1K64D W24C1K32)
+ set(_ninfer_small_t_i8_sources "")
+ set(_ninfer_small_t_i8_sm60_sources "")
+ set(_ninfer_small_t_i8_sm70_sources "")
+@@ -99,11 +102,15 @@ if(NINFER_ARCH_TURING OR NINFER_ARCH_AMPERE OR NINFER_ARCH_BLACKWELL)
  else()
    set(_ninfer_small_t_post_volta OFF)
  endif()
@@ -864,7 +874,7 @@ index 9ed53a2c..94ca75de 100644
  
      detail::bf16_gdn_norm_gating_dispatch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
 diff --git a/tools/convert/gguf_blocks.py b/tools/convert/gguf_blocks.py
-index b58c9abe..cabb05f3 100644
+index 0f1bce7c..3ae32fbc 100644
 --- a/tools/convert/gguf_blocks.py
 +++ b/tools/convert/gguf_blocks.py
 @@ -71,7 +71,7 @@ from .ternary import (
@@ -876,7 +886,7 @@ index b58c9abe..cabb05f3 100644
  # The storage the output head may have: stored blocks, or BF16 words (bf16_source).
  HEAD_TYPES = ("blocks", "BF16")
  
-@@ -578,9 +578,9 @@ def head_source(gguf: GGUFFile) -> tuple[LogicalSource, bool]:
+@@ -623,9 +623,9 @@ def head_source(gguf: GGUFFile) -> tuple[LogicalSource, bool]:
  
  def gdn_control_source(gguf: GGUFFile, tensor: str) -> LogicalSource:
      """A GDN A/B control as its BF16 operand, its value heads in the grouped order: BF16 words
